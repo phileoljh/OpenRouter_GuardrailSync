@@ -79,6 +79,10 @@ def fetch_all_models_raw() -> list[dict]:
         # 判斷是否為特殊負數費率 (例如特定動態路由或暫停模型)
         is_negative = (prompt_price < 0 or completion_price < 0)
 
+        # 判斷是否為 OpenRouter ~ 前綴動態浮動別名（例如 ~recursive/flint-latest:free）
+        # 這類浮動別名在 Guardrail allowed_models 驗證中可能回傳 HTTP 400，且未來可能指向高價模型
+        is_alias = model_id.startswith("~") or (canonical_slug or "").startswith("~")
+
         # 判斷是否為完全免費模型
         is_free = (input_per_m == 0 and output_per_m == 0 and not is_negative)
 
@@ -95,6 +99,7 @@ def fetch_all_models_raw() -> list[dict]:
             "is_free": is_free,
             "is_batch": is_batch,
             "is_negative": is_negative,
+            "is_alias": is_alias,
         })
 
     return parsed_models
@@ -140,6 +145,8 @@ def export_all_models_to_markdown(models: list[dict], filename: str = "models_AL
             note_items.append("Batch 模型")
         if m["is_negative"]:
             note_items.append("負數/動態費率")
+        if m.get("is_alias"):
+            note_items.append("動態別名")
         note_str = "、".join(note_items) if note_items else "-"
 
         # 處理負數價格顯示
@@ -169,7 +176,11 @@ def filter_whitelist_models(models: list[dict]) -> list[dict]:
         if m["is_negative"]:
             continue
 
-        # 3. 檢查費率門檻（包含完全免費模型）
+        # 3. 排除 ~ 前綴動態浮動別名（避免 Guardrail API 400 Invalid allowed_models 與未來費率漂移）
+        if m.get("is_alias"):
+            continue
+
+        # 4. 檢查費率門檻（包含完全免費模型）
         if m["prompt_price"] <= MAX_INPUT_PRICE_PER_TOKEN and m["completion_price"] <= MAX_OUTPUT_PRICE_PER_TOKEN:
             qualified.append(m)
 
@@ -208,7 +219,7 @@ def export_whitelist_to_markdown(models: list[dict], filename: str = "models_whi
         "",
         f"- **匯出時間**：{now_str}",
         f"- **門檻條件**：Input ≤ ${max_input_m}/M , Output ≤ ${max_output_m}/M（含完全免費模型）",
-        "- **過濾規則**：已自動排除所有 Batch 非同步模型與負數特殊模型",
+        "- **過濾規則**：已自動排除所有 Batch 非同步模型、負數特殊模型與 `~` 動態浮動別名",
         f"- **符合模型總數**：{len(models)} 款",
         "",
         "| 模型名稱 | 模型 ID | Context 視窗 | Input 單價 ($/M) | Output 單價 ($/M) | 類型 |",
@@ -230,10 +241,21 @@ def export_whitelist_to_markdown(models: list[dict], filename: str = "models_whi
 
 
 def get_workspace_id() -> str | None:
-    """自動取得當前 Management Key 所屬的 Workspace ID"""
-    url = "https://openrouter.ai/api/v1/guardrails"
+    """自動取得當前 Management Key 所屬的 Workspace ID（優先使用新版 /api/v1/workspaces 端點）"""
+    workspaces_url = "https://openrouter.ai/api/v1/workspaces"
     try:
-        res = requests.get(url, headers=HEADERS, timeout=30)
+        res = requests.get(workspaces_url, headers=HEADERS, timeout=30)
+        if res.status_code == 200:
+            data = res.json().get("data", [])
+            if data and data[0].get("id"):
+                return data[0]["id"]
+    except requests.RequestException:
+        pass
+
+    # 若新版端點不可用，退回舊版 /api/v1/guardrails 取得 workspace_id
+    fallback_url = "https://openrouter.ai/api/v1/guardrails"
+    try:
+        res = requests.get(fallback_url, headers=HEADERS, timeout=30)
         if res.status_code == 200:
             data = res.json().get("data", [])
             if data and "workspace_id" in data[0]:
